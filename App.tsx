@@ -1,9 +1,23 @@
 /// <reference types="vite/client" />
-import React, { useCallback, useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
+import { motion, MotionConfig } from 'motion/react';
+import Tilt from 'react-parallax-tilt';
+import CardBack from './components/CardBack';
+import Deck from './components/Deck';
+import FullscreenViewer from './components/FullscreenViewer';
+import Starfield from './components/Starfield';
+import { burstAtElement, burstCenter } from './utils/celebrate';
 
 const TOTAL_IMAGES = 89; // public/cards/image-card/0.jpg ~ 88.jpg
 const DRAW_COUNT = 3;
-const FLIP_MS = 700;
+
+const SHUFFLE_MS = 1300;
+const DEAL_STAGGER_MS = 150;
+const DEAL_TOTAL_MS = 750;
+const FLIP_STAGGER_MS = 350;
+const FLIP_DURATION_MS = 700;
+
+type Phase = 'idle' | 'shuffling' | 'dealing' | 'revealing' | 'done';
 
 const imageUrl = (i: number) => `${import.meta.env.BASE_URL}cards/image-card/${i}.jpg`;
 
@@ -29,7 +43,11 @@ const loadSaved = (): number[] | null => {
       return null;
     }
     const saved = JSON.parse(localStorage.getItem(STORAGE_KEY) || 'null');
-    if (Array.isArray(saved) && saved.length === DRAW_COUNT && saved.every((n) => Number.isInteger(n) && n >= 0 && n < TOTAL_IMAGES)) {
+    if (
+      Array.isArray(saved) &&
+      saved.length === DRAW_COUNT &&
+      saved.every((n) => Number.isInteger(n) && n >= 0 && n < TOTAL_IMAGES)
+    ) {
       return saved;
     }
   } catch {
@@ -38,40 +56,93 @@ const loadSaved = (): number[] | null => {
   return null;
 };
 
+const preloadImages = (indices: number[]): Promise<void> =>
+  Promise.all(
+    indices.map(
+      (i) =>
+        new Promise<void>((resolve) => {
+          const img = new Image();
+          img.onload = img.onerror = () => resolve();
+          img.src = imageUrl(i);
+        })
+    )
+  ).then(() => undefined);
+
 const App: React.FC = () => {
-  const [cards, setCards] = useState<number[] | null>(loadSaved);
-  const [flipped, setFlipped] = useState(() => cards !== null);
-  const [busy, setBusy] = useState(false);
-  const [zoomed, setZoomed] = useState<number | null>(null); // 当前全屏的卡片位置 (0-2)
+  const [initialSaved] = useState<number[] | null>(loadSaved);
+  const [cards, setCards] = useState<number[] | null>(initialSaved);
+  const [phase, setPhase] = useState<Phase>(initialSaved ? 'done' : 'idle');
+  const [flippedSlots, setFlippedSlots] = useState<boolean[]>([false, false, false]);
+  const [zoomed, setZoomed] = useState<number | null>(null);
+  const [isReturning] = useState<boolean>(initialSaved !== null);
+
+  const slotRefs = useRef<(HTMLDivElement | null)[]>([]);
+  const timersRef = useRef<number[]>([]);
+
+  useEffect(() => {
+    return () => {
+      timersRef.current.forEach((id) => window.clearTimeout(id));
+    };
+  }, []);
+
+  const schedule = (fn: () => void, ms: number) => {
+    const id = window.setTimeout(fn, ms);
+    timersRef.current.push(id);
+  };
 
   const draw = useCallback(() => {
-    if (busy || cards) return; // 已抽过则不能再抽
-    setBusy(true);
+    if (phase !== 'idle' || cards) return;
+
     const next = drawDistinct(DRAW_COUNT);
     try {
       localStorage.setItem(STORAGE_KEY, JSON.stringify(next));
     } catch {
       /* ignore */
     }
-    // 预加载图片，翻开时不闪烁
-    Promise.all(
-      next.map(
-        (i) =>
-          new Promise<void>((resolve) => {
-            const img = new Image();
-            img.onload = img.onerror = () => resolve();
-            img.src = imageUrl(i);
-          })
-      )
-    ).then(() => {
-      setCards(next);
-      requestAnimationFrame(() => setFlipped(true));
-      setTimeout(() => setBusy(false), FLIP_MS + 300);
-    });
-  }, [busy, cards]);
+    setCards(next);
+    setPhase('shuffling');
+
+    const preloadPromise = preloadImages(next);
+
+    // 1. 洗牌 -> 发牌
+    schedule(() => {
+      setPhase('dealing');
+
+      // 2. 发牌到位且图片预加载完成后 -> 依次翻牌
+      schedule(() => {
+        preloadPromise.then(() => {
+          setPhase('revealing');
+
+          for (let pos = 0; pos < DRAW_COUNT; pos++) {
+            const flipStart = pos * FLIP_STAGGER_MS;
+            schedule(() => {
+              setFlippedSlots((prev) => {
+                const updated = [...prev];
+                updated[pos] = true;
+                return updated;
+              });
+
+              // 每张翻开完成时触发该卡位置的星尘粒子
+              schedule(() => {
+                burstAtElement(slotRefs.current[pos]);
+              }, FLIP_DURATION_MS - 60);
+            }, flipStart);
+          }
+
+          // 第三张翻开后再来一次居中的盛大粒子，然后进入 done 状态
+          const allFlippedMs = (DRAW_COUNT - 1) * FLIP_STAGGER_MS + FLIP_DURATION_MS;
+          schedule(() => {
+            burstCenter();
+            setPhase('done');
+          }, allFlippedMs + 120);
+        });
+      }, DEAL_TOTAL_MS);
+    }, SHUFFLE_MS);
+  }, [phase, cards]);
 
   // ---------- 全屏查看 ----------
   const openZoom = (pos: number) => {
+    if (phase !== 'done') return;
     setZoomed(pos);
     const el = document.documentElement;
     if (el.requestFullscreen && !document.fullscreenElement) {
@@ -86,132 +157,176 @@ const App: React.FC = () => {
     }
   }, []);
 
-  const step = useCallback(
-    (delta: number) => {
-      setZoomed((z) => (z === null ? z : (z + delta + DRAW_COUNT) % DRAW_COUNT));
-    },
-    []
-  );
+  const step = useCallback((delta: number) => {
+    setZoomed((z) => (z === null ? z : (z + delta + DRAW_COUNT) % DRAW_COUNT));
+  }, []);
 
-  useEffect(() => {
-    if (zoomed === null) return;
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') closeZoom();
-      if (e.key === 'ArrowRight') step(1);
-      if (e.key === 'ArrowLeft') step(-1);
-    };
-    // 用户按 Esc 退出浏览器全屏时，同时关闭大图
-    const onFsChange = () => {
-      if (!document.fullscreenElement) setZoomed(null);
-    };
-    window.addEventListener('keydown', onKey);
-    document.addEventListener('fullscreenchange', onFsChange);
-    return () => {
-      window.removeEventListener('keydown', onKey);
-      document.removeEventListener('fullscreenchange', onFsChange);
-    };
-  }, [zoomed, closeZoom, step]);
+  const showDeck = phase === 'idle' || phase === 'shuffling' || phase === 'dealing';
+  const showSlots = phase === 'dealing' || phase === 'revealing' || phase === 'done';
 
-  // 移动端左右滑动切换
-  const [touchX, setTouchX] = useState<number | null>(null);
+  const subtitleText =
+    phase === 'done'
+      ? '任选一张或者三张卡牌来介绍一下自己'
+      : phase === 'shuffling' || phase === 'dealing' || phase === 'revealing'
+      ? '静候你的三张卡牌揭晓…'
+      : '深呼吸，点击「抽三张」开启探索';
 
   return (
-    <div className="min-h-screen w-full flex flex-col items-center justify-center bg-gradient-to-b from-slate-50 to-indigo-50 px-4 py-8 select-none">
-      <h1 className="text-2xl md:text-3xl font-bold text-gray-800 mb-2">OH 卡 · 抽三张</h1>
-      <p className={`mb-8 text-center max-w-md min-h-6 ${flipped ? 'text-lg md:text-xl text-gray-700 font-medium' : 'text-gray-500'}`}>
-        {flipped
-          ? '任选一张或者三张卡牌来介绍一下自己'
-          : '点击「抽三张」，抽出属于你的三张卡'}
-      </p>
+    <MotionConfig reducedMotion="user">
+      <div
+        className="relative min-h-screen w-full flex flex-col items-center justify-center px-4 py-8 select-none overflow-hidden"
+        style={{
+          background: 'radial-gradient(circle at 50% 42%, #2a1f5c 0%, #151038 55%, #0b0820 100%)',
+        }}
+      >
+        <Starfield />
 
-      <div className="flex flex-row gap-3 md:gap-8 items-center justify-center mb-10">
-        {Array.from({ length: DRAW_COUNT }).map((_, pos) => (
-          <div
-            key={pos}
-            className={`card-flip w-[28vw] max-w-[240px] aspect-[571/800] cursor-pointer ${flipped ? 'card-flipped' : ''}`}
-            onClick={() => (flipped && cards ? openZoom(pos) : draw())}
+        <div className="relative z-10 w-full flex flex-col items-center">
+          <h1 className="text-3xl md:text-4xl font-bold tracking-wide mb-2 bg-gradient-to-r from-[#f5d67b] via-white to-[#c4b5fd] bg-clip-text text-transparent">
+            OH 卡 · 抽三张
+          </h1>
+
+          <motion.p
+            key={phase === 'done' ? 'done-copy' : 'pre-copy'}
+            initial={phase === 'done' ? { opacity: 0, y: 6 } : false}
+            animate={{ opacity: 1, y: 0 }}
+            transition={{ duration: 0.45 }}
+            className={`mb-8 text-center max-w-md min-h-7 ${
+              phase === 'done'
+                ? 'text-lg md:text-xl text-indigo-50 font-medium'
+                : 'text-sm md:text-base text-indigo-100 opacity-85'
+            }`}
           >
-            <div
-              className="card-inner"
-              style={{ transitionDuration: `${FLIP_MS}ms`, transitionDelay: flipped ? `${pos * 150}ms` : '0ms' }}
+            {subtitleText}
+          </motion.p>
+
+          {/* 牌堆与三卡槽共享居中舞台 */}
+          <div className="relative w-full flex items-center justify-center min-h-[42vw] sm:min-h-[330px] mb-9">
+            {showDeck && (
+              <div className={phase === 'dealing' ? 'absolute inset-0 flex items-center justify-center pointer-events-none' : 'flex items-center justify-center'}>
+                <Deck phase={phase as 'idle' | 'shuffling' | 'dealing'} onDraw={draw} />
+              </div>
+            )}
+
+            {showSlots && cards && (
+              <div className="flex flex-row gap-3 md:gap-8 items-center justify-center">
+                {cards.map((cardIdx, pos) => {
+                  const slotWidthApprox =
+                    typeof window !== 'undefined' ? Math.min(window.innerWidth * 0.28, 230) + (window.innerWidth >= 768 ? 32 : 12) : 220;
+                  const fromCenterX = (1 - pos) * slotWidthApprox;
+
+                  if (phase === 'done') {
+                    return (
+                      <motion.div
+                        key={`done-${pos}`}
+                        initial={isReturning ? { opacity: 0, y: 20 } : false}
+                        animate={{ opacity: 1, y: 0 }}
+                        transition={{ duration: 0.45, delay: isReturning ? pos * 0.12 : 0 }}
+                        className="w-[28vw] max-w-[230px] aspect-[571/800]"
+                      >
+                        <Tilt
+                          tiltMaxAngleX={12}
+                          tiltMaxAngleY={12}
+                          glareEnable={true}
+                          glareMaxOpacity={0.35}
+                          glareColor="#ffffff"
+                          glarePosition="all"
+                          glareBorderRadius="0.75rem"
+                          scale={1.04}
+                          gyroscope={true}
+                          className="w-full h-full rounded-xl"
+                        >
+                          <motion.div
+                            layoutId={`card-${pos}`}
+                            onClick={() => openZoom(pos)}
+                            className="w-full h-full rounded-xl overflow-hidden cursor-pointer card-gold-glow ring-1 ring-[#e8c77a]/45 hover:ring-2 hover:ring-[#f5d67b] transition-shadow"
+                          >
+                            <img
+                              src={imageUrl(cardIdx)}
+                              alt={`OH 卡 ${cardIdx + 1}`}
+                              className="w-full h-full object-cover"
+                              draggable={false}
+                            />
+                          </motion.div>
+                        </Tilt>
+                      </motion.div>
+                    );
+                  }
+
+                  const isFlipped = flippedSlots[pos];
+                  return (
+                    <motion.div
+                      key={`deal-${pos}`}
+                      ref={(el) => {
+                        slotRefs.current[pos] = el;
+                      }}
+                      initial={{ x: fromCenterX, y: -20, scale: 0.8, opacity: 0 }}
+                      animate={{ x: 0, y: 0, scale: 1, opacity: 1 }}
+                      transition={{
+                        type: 'spring',
+                        stiffness: 120,
+                        damping: 14,
+                        delay: pos * (DEAL_STAGGER_MS / 1000),
+                      }}
+                      className={`card-flip w-[28vw] max-w-[230px] aspect-[571/800] ${
+                        isFlipped ? 'card-flipped' : ''
+                      }`}
+                    >
+                      <div className="card-inner">
+                        <div className="card-front overflow-hidden">
+                          <CardBack />
+                        </div>
+                        <div
+                          className={`card-back bg-white overflow-hidden ${
+                            isFlipped ? 'card-reveal-glow' : ''
+                          }`}
+                        >
+                          <img
+                            src={imageUrl(cardIdx)}
+                            alt={`OH 卡 ${cardIdx + 1}`}
+                            className="w-full h-full object-cover"
+                            draggable={false}
+                          />
+                        </div>
+                      </div>
+                    </motion.div>
+                  );
+                })}
+              </div>
+            )}
+          </div>
+
+          {phase !== 'done' ? (
+            <button
+              onClick={draw}
+              disabled={phase !== 'idle'}
+              className={`px-10 py-3.5 rounded-full text-lg font-medium text-white bg-gradient-to-r from-violet-600 via-purple-600 to-fuchsia-600 transition-all cursor-pointer disabled:opacity-65 disabled:cursor-wait ${
+                phase === 'idle' ? 'btn-pulse-glow hover:scale-105 active:scale-95' : ''
+              }`}
             >
-              {/* 卡背 */}
-              <div className="card-front bg-gradient-to-br from-indigo-500 to-purple-600 border-4 border-white shadow-xl flex items-center justify-center hover:brightness-110 transition">
-                <div className="text-white/90 flex flex-col items-center">
-                  <svg xmlns="http://www.w3.org/2000/svg" fill="none" viewBox="0 0 24 24" strokeWidth={1} stroke="currentColor" className="w-8 h-8 md:w-12 md:h-12 mb-2">
-                    <circle cx="12" cy="12" r="6" />
-                    <circle cx="12" cy="12" r="1.8" fill="currentColor" />
-                  </svg>
-                  <span className="font-serif italic text-xs md:text-sm">OH</span>
-                </div>
-              </div>
-              {/* 卡面 */}
-              <div className="card-back bg-white overflow-hidden shadow-2xl hover:ring-4 hover:ring-indigo-300 transition">
-                {cards && (
-                  <img src={imageUrl(cards[pos])} alt={`OH 卡 ${cards[pos] + 1}`} className="w-full h-full object-cover" draggable={false} />
-                )}
-              </div>
-            </div>
-          </div>
-        ))}
-      </div>
-
-      {!cards ? (
-        <button
-          onClick={draw}
-          disabled={busy}
-          className="px-10 py-3 bg-primary text-white text-lg rounded-full shadow-lg hover:bg-indigo-600 active:scale-95 transition disabled:opacity-60 disabled:cursor-wait cursor-pointer"
-        >
-          {busy ? '洗牌中…' : '抽三张'}
-        </button>
-      ) : (
-        <p className="text-sm text-gray-400">点击卡牌可全屏查看 · 每人只能抽一次</p>
-      )}
-
-      {/* 全屏大图 */}
-      {zoomed !== null && cards && (
-        <div
-          className="fixed inset-0 z-50 bg-black flex items-center justify-center animate-fade-in"
-          onClick={closeZoom}
-          onTouchStart={(e) => setTouchX(e.touches[0].clientX)}
-          onTouchEnd={(e) => {
-            if (touchX === null) return;
-            const dx = e.changedTouches[0].clientX - touchX;
-            if (Math.abs(dx) > 50) {
-              e.preventDefault();
-              step(dx < 0 ? 1 : -1);
-            }
-            setTouchX(null);
-          }}
-        >
-          <img
-            src={imageUrl(cards[zoomed])}
-            alt={`OH 卡 ${cards[zoomed] + 1}`}
-            className="max-w-full max-h-full object-contain"
-            draggable={false}
-          />
-
-          <button
-            onClick={(e) => { e.stopPropagation(); step(-1); }}
-            className="absolute left-2 md:left-6 top-1/2 -translate-y-1/2 w-12 h-12 rounded-full bg-white/15 hover:bg-white/30 text-white text-2xl cursor-pointer"
-            aria-label="上一张"
-          >‹</button>
-          <button
-            onClick={(e) => { e.stopPropagation(); step(1); }}
-            className="absolute right-2 md:right-6 top-1/2 -translate-y-1/2 w-12 h-12 rounded-full bg-white/15 hover:bg-white/30 text-white text-2xl cursor-pointer"
-            aria-label="下一张"
-          >›</button>
-          <button
-            onClick={(e) => { e.stopPropagation(); closeZoom(); }}
-            className="absolute top-3 right-3 md:top-6 md:right-6 w-11 h-11 rounded-full bg-white/15 hover:bg-white/30 text-white text-xl cursor-pointer"
-            aria-label="关闭"
-          >✕</button>
-          <div className="absolute bottom-4 left-1/2 -translate-x-1/2 text-white/70 text-sm">
-            {zoomed + 1} / {DRAW_COUNT} · 点击任意处返回
-          </div>
+              {phase === 'idle' ? '抽三张' : phase === 'shuffling' ? '洗牌中…' : '发牌中…'}
+            </button>
+          ) : (
+            <motion.p
+              initial={{ opacity: 0 }}
+              animate={{ opacity: 1 }}
+              transition={{ delay: 0.2, duration: 0.5 }}
+              className="text-sm text-indigo-200/50"
+            >
+              点击卡牌可全屏查看 · 每人只能抽一次
+            </motion.p>
+          )}
         </div>
-      )}
-    </div>
+
+        <FullscreenViewer
+          cards={cards}
+          zoomed={zoomed}
+          imageUrl={imageUrl}
+          onClose={closeZoom}
+          onStep={step}
+        />
+      </div>
+    </MotionConfig>
   );
 };
 
