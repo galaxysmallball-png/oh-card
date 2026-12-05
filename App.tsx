@@ -118,10 +118,10 @@ const App: React.FC = () => {
   return (
     <div className="min-h-screen w-full flex flex-col items-center justify-center bg-gradient-to-b from-slate-50 to-indigo-50 px-4 py-8 select-none">
       <h1 className="text-2xl md:text-3xl font-bold text-gray-800 mb-2">OH 卡 · 抽三张</h1>
-      <p className="text-gray-500 mb-8 text-center max-w-md min-h-6">
+      <p className={`mb-8 text-center max-w-md min-h-6 ${flipped ? 'text-lg md:text-xl text-gray-700 font-medium' : 'text-gray-500'}`}>
         {flipped
-          ? '点击任意一张卡牌可全屏查看'
-          : '深呼吸，想着你此刻的问题，然后点击「抽三张」'}
+          ? '任选一张或者三张卡牌来介绍一下自己'
+          : '点击「抽三张」，抽出属于你的三张卡'}
       </p>
 
       <div className="flex flex-row gap-3 md:gap-8 items-center justify-center mb-10">
@@ -165,7 +165,7 @@ const App: React.FC = () => {
           {busy ? '洗牌中…' : '抽三张'}
         </button>
       ) : (
-        <p className="text-sm text-gray-400">每人只能抽一次，这是属于你的三张卡</p>
+        <p className="text-sm text-gray-400">点击卡牌可全屏查看 · 每人只能抽一次</p>
       )}
 
       {/* 全屏大图 */}
