@@ -17,41 +17,58 @@ const drawDistinct = (n: number): number[] => {
   return pool.slice(0, n);
 };
 
+// 每人只能抽一次：结果保存在本浏览器 localStorage
+// 主持人如需让大家重新抽，可访问 ?reset 清除本机记录
+const STORAGE_KEY = 'oh-card-draw3';
+
+const loadSaved = (): number[] | null => {
+  try {
+    if (new URLSearchParams(window.location.search).has('reset')) {
+      localStorage.removeItem(STORAGE_KEY);
+      window.history.replaceState(null, '', window.location.pathname);
+      return null;
+    }
+    const saved = JSON.parse(localStorage.getItem(STORAGE_KEY) || 'null');
+    if (Array.isArray(saved) && saved.length === DRAW_COUNT && saved.every((n) => Number.isInteger(n) && n >= 0 && n < TOTAL_IMAGES)) {
+      return saved;
+    }
+  } catch {
+    /* ignore */
+  }
+  return null;
+};
+
 const App: React.FC = () => {
-  const [cards, setCards] = useState<number[] | null>(null);
-  const [flipped, setFlipped] = useState(false);
+  const [cards, setCards] = useState<number[] | null>(loadSaved);
+  const [flipped, setFlipped] = useState(() => cards !== null);
   const [busy, setBusy] = useState(false);
   const [zoomed, setZoomed] = useState<number | null>(null); // 当前全屏的卡片位置 (0-2)
 
   const draw = useCallback(() => {
-    if (busy) return;
+    if (busy || cards) return; // 已抽过则不能再抽
     setBusy(true);
-    const doDraw = () => {
-      const next = drawDistinct(DRAW_COUNT);
-      // 预加载图片，翻开时不闪烁
-      Promise.all(
-        next.map(
-          (i) =>
-            new Promise<void>((resolve) => {
-              const img = new Image();
-              img.onload = img.onerror = () => resolve();
-              img.src = imageUrl(i);
-            })
-        )
-      ).then(() => {
-        setCards(next);
-        requestAnimationFrame(() => setFlipped(true));
-        setTimeout(() => setBusy(false), FLIP_MS + 300);
-      });
-    };
-    if (flipped) {
-      // 先翻回背面，再重新抽
-      setFlipped(false);
-      setTimeout(doDraw, FLIP_MS + 100);
-    } else {
-      doDraw();
+    const next = drawDistinct(DRAW_COUNT);
+    try {
+      localStorage.setItem(STORAGE_KEY, JSON.stringify(next));
+    } catch {
+      /* ignore */
     }
-  }, [busy, flipped]);
+    // 预加载图片，翻开时不闪烁
+    Promise.all(
+      next.map(
+        (i) =>
+          new Promise<void>((resolve) => {
+            const img = new Image();
+            img.onload = img.onerror = () => resolve();
+            img.src = imageUrl(i);
+          })
+      )
+    ).then(() => {
+      setCards(next);
+      requestAnimationFrame(() => setFlipped(true));
+      setTimeout(() => setBusy(false), FLIP_MS + 300);
+    });
+  }, [busy, cards]);
 
   // ---------- 全屏查看 ----------
   const openZoom = (pos: number) => {
@@ -139,13 +156,17 @@ const App: React.FC = () => {
         ))}
       </div>
 
-      <button
-        onClick={draw}
-        disabled={busy}
-        className="px-10 py-3 bg-primary text-white text-lg rounded-full shadow-lg hover:bg-indigo-600 active:scale-95 transition disabled:opacity-60 disabled:cursor-wait cursor-pointer"
-      >
-        {busy ? '洗牌中…' : flipped ? '重新抽三张' : '抽三张'}
-      </button>
+      {!cards ? (
+        <button
+          onClick={draw}
+          disabled={busy}
+          className="px-10 py-3 bg-primary text-white text-lg rounded-full shadow-lg hover:bg-indigo-600 active:scale-95 transition disabled:opacity-60 disabled:cursor-wait cursor-pointer"
+        >
+          {busy ? '洗牌中…' : '抽三张'}
+        </button>
+      ) : (
+        <p className="text-sm text-gray-400">每人只能抽一次，这是属于你的三张卡</p>
+      )}
 
       {/* 全屏大图 */}
       {zoomed !== null && cards && (
